@@ -16,7 +16,7 @@ namespace NinjaTrader.NinjaScript.Strategies
     {
         // Bump on every behaviour change; printed at startup and shown as the
         // strategy description, so the Output window shows which build is running.
-        private const string ScriptVersion = "2026.11.06";
+        private const string ScriptVersion = "2026.11.13";
 
         private Order longOrder;
         private Order entryTimeoutOrder;
@@ -474,7 +474,11 @@ namespace NinjaTrader.NinjaScript.Strategies
             lock (exitOrdersSync)
             {
                 Order order = entryTimeoutOrder;
+                // Only an order the broker has acknowledged can trigger. A price at the
+                // level while the order is still in flight usually means the broker will
+                // reject it (2026-11-13), not that it triggered.
                 if (order == null || Order.IsTerminalState(order.OrderState)
+                    || order.OrderState == OrderState.Initialized || order.OrderState == OrderState.Submitted
                     || order.OrderType != OrderType.StopLimit || order.OrderAction != OrderAction.Buy
                     || order.StopPrice <= 0 || lastPrice < order.StopPrice
                     || entryTriggeredAt != Core.Globals.MinDate)
@@ -593,8 +597,8 @@ namespace NinjaTrader.NinjaScript.Strategies
                         && order.StopPrice > 0 && lastPrice <= order.StopPrice)
                     {
                         stopTriggeredAt = Core.Globals.Now;
-                        Print($"[{stopTriggeredAt}] [{EntrySignalName}] Stop price reached at {lastPrice}; "
-                            + "unfilled stop quantity will exit at market after 60 seconds");
+                        Report($"[{stopTriggeredAt}] [{EntrySignalName}] Stop price reached at {lastPrice}; "
+                            + "unfilled stop quantity will exit at market after 60 seconds", LogLevel.Warning);
                         return;
                     }
                 }
@@ -692,8 +696,8 @@ namespace NinjaTrader.NinjaScript.Strategies
                     if ((now - stopTriggeredAt).TotalSeconds < 60)
                         return;
                     stopFallbackRequested = true;
-                    Print($"[{now}] [{EntrySignalName}] Stop timeout: cancelling entry/stop/target orders "
-                        + "before selling the remaining position at market");
+                    Report($"[{now}] [{EntrySignalName}] Stop timeout: cancelling entry/stop/target orders "
+                        + "before selling the remaining position at market", LogLevel.Warning);
                 }
                 stops = stopOrders.ToArray();
                 targets = takeProfitOrders.ToArray();
@@ -744,12 +748,14 @@ namespace NinjaTrader.NinjaScript.Strategies
                     if (submitted != null && !Order.IsTerminalState(submitted.OrderState))
                         stopFallbackOrder = submitted;
                 }
-                Print($"[{now}] [{EntrySignalName}] Stop timeout market exit quantity={remaining}: "
-                    + (submitted == null ? "API returned no order; will retry" : submitted.OrderState.ToString()));
+                Report($"[{now}] [{EntrySignalName}] Stop timeout market exit quantity={remaining}: "
+                    + (submitted == null ? "API returned no order; will retry" : submitted.OrderState.ToString()),
+                    LogLevel.Warning);
             }
             catch (Exception ex)
             {
-                Print($"[{now}] [{EntrySignalName}] Stop timeout market exit failed: {ex.Message}; will retry");
+                Report($"[{now}] [{EntrySignalName}] Stop timeout market exit failed: {ex.Message}; will retry",
+                    LogLevel.Warning);
             }
             finally
             {
@@ -1074,6 +1080,15 @@ namespace NinjaTrader.NinjaScript.Strategies
         // Latched until restart once this strategy's exits are unsafe to send.
         private bool exitsHalted;
 
+        // Output window AND NinjaTrader's log (Log tab and the log files), so exit-safety
+        // events can be reconstructed from the log folder afterwards.
+        private void Report(string message, LogLevel level)
+        {
+            Print(message);
+            try { Log(message, level); }
+            catch { }
+        }
+
         private void HaltExits(string reason)
         {
             lock (exitOrdersSync)
@@ -1082,8 +1097,9 @@ namespace NinjaTrader.NinjaScript.Strategies
                     return;
                 exitsHalted = true;
             }
-            Print($"[{Core.Globals.Now}] [{EntrySignalName}] ⛔ EXITS HALTED: {reason}. Check the account at "
-                + "the broker now and protect or flatten the position there.");
+            // LogLevel.Alert also raises NinjaTrader's alert pop-up.
+            Report($"[{Core.Globals.Now}] [{EntrySignalName}] ⛔ EXITS HALTED: {reason}. Check the account at "
+                + "the broker now and protect or flatten the position there.", LogLevel.Alert);
         }
 
         // Exchange price limits reject a protective sell stop-limit whose limit price
@@ -1094,6 +1110,26 @@ namespace NinjaTrader.NinjaScript.Strategies
         // fails the seat's exits halt with an operator alert. Each rejection is handled
         // once.
         private readonly HashSet<Order> handledProtectiveRejections = new HashSet<Order>();
+
+        // A buy stop must sit above the last trade. When the market reaches the entry
+        // level in the instant between the bar-close check and the order's arrival, the
+        // broker rejects it ("buy order stop price must be above trade price"; observed
+        // 2026-11-13). The signal is skipped, with no retry: a buy limit placed after the
+        // market has passed the level tested worse than skipping (MT5_Redgreen_tester
+        // docs/baseline/entry-rescue).
+        private void HandleEntryRejection(Order order, string nativeError)
+        {
+            lock (exitOrdersSync)
+                if (entryTimeoutOrder == order)
+                    ResetEntryTimeoutTracking();
+            if (ReferenceEquals(longOrder, order))
+                longOrder = null;
+            bool pastLevel = nativeError != null
+                && nativeError.IndexOf("trade price", StringComparison.OrdinalIgnoreCase) >= 0;
+            Report($"[{Core.Globals.Now}] [{EntrySignalName}] ⚠️ Entry @ {order.StopPrice} rejected by the broker"
+                + (pastLevel ? ": the market traded at or above the entry level before the order arrived" : "")
+                + $" (broker: '{nativeError}'). Signal skipped, no retry.", LogLevel.Warning);
+        }
 
         private void HandleProtectiveRejection(Order order)
         {
@@ -1117,13 +1153,13 @@ namespace NinjaTrader.NinjaScript.Strategies
                         + "may have no stop");
                     return;
                 }
-                Print($"[{now}] [{EntrySignalName}] ⚠️ Protective stop-market @ {order.StopPrice} rejected too; "
-                    + "exiting at market");
+                Report($"[{now}] [{EntrySignalName}] ⚠️ Protective stop-market @ {order.StopPrice} rejected too; "
+                    + "exiting at market", LogLevel.Warning);
             }
             else if (order.Name == StopLossSignalName && order.StopPrice > 0)
             {
-                Print($"[{now}] [{EntrySignalName}] ⚠️ Protective stop-limit @ {order.StopPrice} rejected; "
-                    + "re-sending it as a stop-market at the same price");
+                Report($"[{now}] [{EntrySignalName}] ⚠️ Protective stop-limit @ {order.StopPrice} rejected; "
+                    + "re-sending it as a stop-market at the same price", LogLevel.Warning);
                 Order replacement = ExitLongStopMarket(0, true, quantity, order.StopPrice,
                     StopMarketName, EntrySignalName);
                 if (replacement != null)
@@ -1131,7 +1167,8 @@ namespace NinjaTrader.NinjaScript.Strategies
                     TrackOrder(stopOrders, replacement);
                     return;
                 }
-                Print($"[{now}] [{EntrySignalName}] ⚠️ Stop-market API returned no order; exiting at market");
+                Report($"[{now}] [{EntrySignalName}] ⚠️ Stop-market API returned no order; exiting at market",
+                    LogLevel.Warning);
             }
             else
                 return;
@@ -1155,6 +1192,8 @@ namespace NinjaTrader.NinjaScript.Strategies
                 lock (exitOrdersSync)
                     stopFallbackEntryOrder = order;
                 longOrder = order;
+                if (orderState == OrderState.Rejected)
+                    HandleEntryRejection(order, nativeError);
             }
             else if (order.Name == StopLossSignalName || order.Name == StopMarketName)
             {

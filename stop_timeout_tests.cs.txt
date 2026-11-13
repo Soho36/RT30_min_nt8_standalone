@@ -9,7 +9,13 @@ namespace TimeoutModel
     public enum OrderState { Initialized, Submitted, Accepted, Working, PartFilled, ChangePending, ChangeSubmitted, CancelPending, CancelSubmitted, Cancelled, Rejected, Filled, Unknown }
     public enum OrderType { StopLimit, Limit, Market }
     public enum OrderAction { Sell, Buy }
-    public class Position { public MarketPosition MarketPosition = MarketPosition.Long; public int Quantity = 10; }
+    public class Position { public MarketPosition MarketPosition = MarketPosition.Long; public int Quantity = 10; public Instrument Instrument = new Instrument(); }
+    public class Instrument { public string FullName = "MNQ DEC26"; }
+    public enum LogLevel { Information, Warning, Alert, Error }
+    public enum ConnectionStatus { Connected, ConnectionLost, Disconnected }
+    public class Connection { public ConnectionStatus Status = ConnectionStatus.Connected; }
+    // The account's position list holds NinjaTrader.Cbi.Position objects.
+    public class Account { public List<NinjaTrader.Cbi.Position> Positions = new List<NinjaTrader.Cbi.Position>(); public Connection Connection = new Connection(); }
     public class Execution { public Order Order; }
     public class Order
     {
@@ -23,10 +29,14 @@ namespace TimeoutModel
         public static bool IsTerminalState(OrderState state) { return state == OrderState.Filled || state == OrderState.Cancelled || state == OrderState.Rejected; }
     }
 }
+namespace NinjaTrader.Cbi { public class Position : TimeoutModel.Position { } }
 public class TimeoutHarness
 {
     /* FIELDS */
     /* METHODS */
+    /* EXTRA MEMBERS */
+    public List<string> Logged = new List<string>();
+    private void Log(string message, LogLevel level) { Logged.Add(level + " " + message); }
     private readonly object exitOrdersSync = new object();
     private readonly List<Order> stopOrders = new List<Order>();
     private readonly List<Order> takeProfitOrders = new List<Order>();
@@ -145,6 +155,7 @@ public static class TimeoutTests
         Case("New trade has new clock", () => { var h = Ready(); h.Price(99); h.Poll(60); h.FillMarket(10); h.Poll(1); h.ClearForNewTrade(); h.Price(99); h.Poll(59); Assert(h.Submissions == 1, "Stale trigger"); h.Poll(1); Assert(h.Submissions == 2, "New trigger missed"); });
         Case("Terminated strategy does nothing", () => { var h = Ready(); h.Price(99); h.State = State.Terminated; h.Poll(120); h.TimerPoll(); Assert(h.Submissions == 0, "Ran after termination"); });
         Case("Entry below trigger stays working", () => { var h = FlatEntry(); var entry = h.NewEntry(); h.Price(104); h.Poll(3600); Assert(h.Cancels == 0 && entry.OrderState == OrderState.Working, "Cancelled an untriggered entry"); });
+        Case("In-flight entry does not arm trigger", () => { var h = FlatEntry(); var entry = h.NewEntry(); entry.OrderState = OrderState.Submitted; h.Price(106); Assert(h.EntryTriggered == Core.Globals.MinDate, "Armed before broker acknowledgement"); entry.OrderState = OrderState.Accepted; h.Price(106); Assert(h.EntryTriggered != Core.Globals.MinDate, "Acknowledged entry did not arm"); });
         Case("Entry 25-minute deadline", () => { var h = FlatEntry(); var entry = h.NewEntry(); h.Price(106); h.Poll(1499.999); Assert(h.Cancels == 0, "Entry cancelled early"); h.Poll(.001); Assert(h.Cancels == 1 && entry.OrderState == OrderState.Cancelled && h.Submissions == 0, "Did not cancel at 25 minutes"); });
         Case("Entry recovery preserves trigger", () => { var h = FlatEntry(); h.NewEntry(); h.Price(106); var t = h.EntryTriggered; h.Poll(600); h.Price(104); h.Price(106); Assert(h.EntryTriggered == t, "Entry clock restarted"); h.Poll(900); Assert(h.Cancels == 1, "Recovery disarmed expiry"); });
         Case("Fully filled entry does not expire", () => { var h = FlatEntry(); var entry = h.NewEntry(); h.Price(106); entry.Filled = 10; entry.OrderState = OrderState.Filled; h.Execute(entry, 10); h.Position.Quantity = 10; h.Position.MarketPosition = MarketPosition.Long; h.Poll(1500); Assert(h.Cancels == 0 && h.Submissions == 0, "Cancelled a filled entry or exited position"); });

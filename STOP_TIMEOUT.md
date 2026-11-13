@@ -60,8 +60,17 @@ Run in PowerShell 7:
 ```
 
 This runs 37 scenarios against the actual timeout methods extracted from each
-source and compiles both complete scripts plus `PropRouter.cs` against the locally
-installed NT8 assemblies. It does not run NinjaTrader's managed-order engine or a
+source (standalone RR, routed RR, standalone GG), 12 routed-only account-check
+scenarios (`stop_timeout_routed_tests.cs.txt`, including the 2026-11-12
+`PositionAccount` misread), the RR->GG transform self-test (`gg_sync.py`) and the
+green-run cases, and compiles the complete scripts plus `PropRouter.cs` against the
+locally installed NT8 assemblies. Harnesses compile with NinjaTrader's bundled
+Roslyn (Windows PowerShell's `Add-Type` cannot parse C# 6), via
+`Accounts_staggering\nt8\tests\NinjaTraderRoslyn.ps1`.
+
+Since 2026.11.12, stop-timeout steps, rejected-stop handling and exit halts are
+also written to NinjaTrader's log (a halt as `LogLevel.Alert`), not only the
+Output window. It does not run NinjaTrader's managed-order engine or a
 broker. Before live use, compile the strategies in NinjaTrader and verify a
 missed stop-limit fill in Simulation/Playback, including cancellation and fills.
 Existing enabled instances must be restarted to run the updated code.

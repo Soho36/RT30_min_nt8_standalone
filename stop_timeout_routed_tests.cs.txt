@@ -1,0 +1,84 @@
+// Routed-only stop-timeout scenarios: the outside-close account check.
+// verify_stop_timeout.ps1 inserts ROUTED MEMBERS into the harness and compiles
+// these cases only for the routed strategy.
+//
+// 2026-11-12, account 15: the stop-limit triggered without filling. The fallback
+// cancelled it, PositionAccount then read "Flat 0" while the account was really
+// long, and the fallback halted. The long had no stop for two hours. These cases
+// pin down the rule: halt only on a proven, persistent outside close, decided
+// before anything is cancelled.
+
+/* ROUTED MEMBERS
+    public Position PositionAccount = new Position();
+    public Account Account = new Account();
+    public Instrument Instrument = new Instrument();
+    public bool Halted { get { return exitsHalted; } }
+    private void PublishStatus() { }
+    private bool IsAccountConnected()
+    {
+        return Account != null && Account.Connection != null && Account.Connection.Status == ConnectionStatus.Connected;
+    }
+    // Both account reads default to the strategy's own long 10.
+    public void AccountReads(MarketPosition propertySide, int propertyQuantity, MarketPosition listSide, int listQuantity)
+    {
+        PositionAccount.MarketPosition = propertySide;
+        PositionAccount.Quantity = propertyQuantity;
+        Account.Positions.Clear();
+        if (listSide != MarketPosition.Flat)
+            Account.Positions.Add(new NinjaTrader.Cbi.Position { MarketPosition = listSide, Quantity = listQuantity });
+    }
+    public void SeedAccountLong() { AccountReads(MarketPosition.Long, 10, MarketPosition.Long, 10); }
+ROUTED MEMBERS */
+
+public static class RoutedTimeoutTests
+{
+    private static int cases;
+    private static void Assert(bool value, string message) { if (!value) throw new Exception(message); }
+    private static void Case(string name, Action test) { test(); cases++; Console.WriteLine("PASS " + name); }
+    private static TimeoutHarness Ready() { var h = new TimeoutHarness(); h.AutoConfirmCancels = true; h.SeedAccountLong(); return h; }
+    public static void Run()
+    {
+        Case("Account healthy: normal market exit", () => { var h = Ready(); h.Price(99); h.Poll(60); Assert(h.Submissions == 1 && !h.Halted, "Healthy account did not exit"); });
+        Case("2026-11-12 replay: PositionAccount misreads Flat 0, list shows long -> market exit, no halt", () =>
+        {
+            var h = Ready(); h.AccountReads(MarketPosition.Flat, 0, MarketPosition.Long, 10);
+            h.Price(99); h.Poll(60); h.Poll(5);
+            Assert(!h.Halted && h.Submissions == 1 && h.SubmittedQuantity == 10, "Single misread halted or blocked the exit");
+        });
+        Case("PositionAccount unavailable -> market exit", () => { var h = Ready(); h.PositionAccount = null; h.Price(99); h.Poll(60); Assert(!h.Halted && h.Submissions == 1, "Unavailable read blocked the exit"); });
+        Case("Account list unavailable -> market exit", () => { var h = Ready(); h.AccountReads(MarketPosition.Flat, 0, MarketPosition.Flat, 0); h.Account.Positions = null; h.Price(99); h.Poll(60); Assert(!h.Halted && h.Submissions == 1, "Unavailable list blocked the exit"); });
+        Case("Disconnected account is not proof -> market exit", () => { var h = Ready(); h.AccountReads(MarketPosition.Flat, 0, MarketPosition.Flat, 0); h.Account.Connection.Status = ConnectionStatus.ConnectionLost; h.Price(99); h.Poll(60); Assert(!h.Halted && h.Submissions == 1, "Disconnected read blocked the exit"); });
+        Case("Other instrument in the list does not count", () => { var h = Ready(); h.AccountReads(MarketPosition.Long, 10, MarketPosition.Long, 10); h.Account.Positions[0].Instrument = new Instrument { FullName = "NQ DEC26" }; h.Price(99); h.Poll(60); h.Poll(5); Assert(!h.Halted && h.Submissions == 1, "Disagreeing reads must not halt"); });
+        Case("Proven close: stop stays live while confirming, then cancel + halt, no sell", () =>
+        {
+            var h = Ready(); h.AccountReads(MarketPosition.Flat, 0, MarketPosition.Flat, 0);
+            h.Price(99); h.Poll(60);
+            Assert(h.Cancels == 0 && h.Submissions == 0 && !h.Halted, "Acted before confirmation");
+            h.Poll(2.5);
+            Assert(h.Cancels == 0 && !h.Halted, "Confirmed too early");
+            h.Poll(0.5);
+            Assert(h.Halted && h.Submissions == 0 && h.Cancels >= 1 && h.Stop.OrderState == OrderState.Cancelled, "Proven close did not cancel and halt");
+            h.Poll(10);
+            Assert(h.Submissions == 0, "Sold after halt");
+        });
+        Case("Transient flat read recovers -> market exit", () =>
+        {
+            var h = Ready(); h.AccountReads(MarketPosition.Flat, 0, MarketPosition.Flat, 0);
+            h.Price(99); h.Poll(60); h.Poll(1);
+            h.SeedAccountLong(); h.Poll(1);
+            Assert(!h.Halted && h.Submissions == 1, "Recovered account did not exit");
+        });
+        Case("Flat-then-recover restarts the confirmation clock", () =>
+        {
+            var h = Ready(); h.AutoConfirmCancels = false; h.AccountReads(MarketPosition.Flat, 0, MarketPosition.Flat, 0);
+            h.Price(99); h.Poll(60); h.Poll(2);
+            h.SeedAccountLong(); h.Poll(0.5);          // clears the clock; stop cancel now pending
+            h.AccountReads(MarketPosition.Flat, 0, MarketPosition.Flat, 0); h.Poll(0.5);
+            Assert(!h.Halted, "Old confirmation time reused");
+        });
+        Case("Smaller account long than strategy is a proven partial close", () => { var h = Ready(); h.AccountReads(MarketPosition.Long, 4, MarketPosition.Long, 4); h.Price(99); h.Poll(60); h.Poll(3); Assert(h.Halted && h.Submissions == 0, "Partial outside close not detected"); });
+        Case("Halt is written to the NinjaTrader log as an alert", () => { var h = Ready(); h.AccountReads(MarketPosition.Flat, 0, MarketPosition.Flat, 0); h.Price(99); h.Poll(60); h.Poll(3); Assert(h.Logged.Exists(l => l.StartsWith("Alert ") && l.Contains("EXITS HALTED")), "Halt not logged as alert"); });
+        Case("Fallback steps reach the NinjaTrader log", () => { var h = Ready(); h.Price(99); h.Poll(60); Assert(h.Logged.Exists(l => l.Contains("Stop price reached")) && h.Logged.Exists(l => l.Contains("Stop timeout market exit")), "Fallback steps not logged"); });
+        Console.WriteLine(cases + " routed account-check cases passed.");
+    }
+}
