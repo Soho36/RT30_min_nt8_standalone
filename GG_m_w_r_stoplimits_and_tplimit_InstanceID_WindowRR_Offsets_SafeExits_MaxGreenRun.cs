@@ -16,7 +16,7 @@ namespace NinjaTrader.NinjaScript.Strategies
     {
         // Bump on every behaviour change; printed at startup and shown as the
         // strategy description, so the Output window shows which build is running.
-        private const string ScriptVersion = "2026.11.13";
+        private const string ScriptVersion = "2026.12.03";
 
         private Order longOrder;
         private Order entryTimeoutOrder;
@@ -80,6 +80,19 @@ namespace NinjaTrader.NinjaScript.Strategies
         [Range(0, int.MaxValue)]
         [Display(Name = "Exit Offset (ticks)", Order = 5, GroupName = "Risk Management")]
         public int ExitOffset { get; set; }
+
+        // ===== PROP FIRM 30% NEGATIVE P&L (MAE) LIMIT =====
+        [NinjaScriptProperty]
+        [Range(0.0, double.MaxValue)]
+        [Display(Name = "Account starting balance", Order = 6, GroupName = "Risk Management",
+                 Description = "This account's starting balance: 25000 on a 25K account, 50000 on a 50K account. With the drawdown it sets PropFirm's 30% negative P&L limit. 0 = not set: every entry is skipped.")]
+        public double AccountStartBalance { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, double.MaxValue)]
+        [Display(Name = "Account trailing drawdown", Order = 7, GroupName = "Risk Management",
+                 Description = "This account's max trailing drawdown in dollars: 1500 on a 25K account, 2500 on a 50K account. 0 = not set: every entry is skipped.")]
+        public double AccountDrawdown { get; set; }
 
         // ===== GREEN-RUN ENTRY FILTER =====
         [NinjaScriptProperty]
@@ -363,6 +376,8 @@ namespace NinjaTrader.NinjaScript.Strategies
                 UseCustomQuantity = false;
                 CustomQuantity = 1;
                 ExitOffset = 0;
+                AccountStartBalance = 0; // Not set: no entries until the account plan is entered.
+                AccountDrawdown = 0;
                 MaxGreenRun = 0; // Disabled by default, matching the MT5 variant.
                 EntryExpiryBars = 0; // Off by default: untriggered entries stay working.
                 UseTradeWindow = true;
@@ -408,6 +423,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 positionRiskReward = 0;
                 ResetExitTracking();
                 Print($"=== Strategy entering REALTIME mode (Instance {InstanceId}, signal={EntrySignalName}, version {ScriptVersion}) ===");
+                ReportMaeLimitSetup();
                 StartStopFallbackTimer();
             }
             else if (State == State.Terminated)
@@ -795,6 +811,44 @@ namespace NinjaTrader.NinjaScript.Strategies
             return windowRiskRewards[time.Hour];
         }
 
+        // PropFirm legacy 30% negative P&L (MAE) limit: open loss may not exceed 30% of the
+        // start-of-day profit, or 30% of the trailing drawdown until that profit reaches
+        // the safety net (drawdown + 100). Start-of-day profit is NinjaTrader's
+        // start-of-day cash minus the starting balance; if that cannot be read, the
+        // drawdown is the basis. 0 until the account plan is set.
+        private double GetMaeLimit()
+        {
+            if (!(AccountStartBalance > 0) || !(AccountDrawdown > 0)
+                || double.IsInfinity(AccountStartBalance) || double.IsInfinity(AccountDrawdown))
+                return 0;
+
+            double sodCash = double.NaN;
+            try
+            {
+                sodCash = Account.Get(AccountItem.SodCashValue, Currency.UsDollar);
+            }
+            catch (Exception ex)
+            {
+                Print($"[{Core.Globals.Now}] [{EntrySignalName}] ⚠️ Could not read start-of-day cash ({ex.Message}); "
+                    + "using the trailing drawdown for the 30% limit");
+            }
+            double profit = sodCash - AccountStartBalance;
+            bool aboveSafetyNet = !double.IsNaN(profit) && !double.IsInfinity(profit)
+                && profit >= AccountDrawdown + 100;
+            return 0.30 * (aboveSafetyNet ? profit : AccountDrawdown);
+        }
+
+        private void ReportMaeLimitSetup()
+        {
+            double limit = GetMaeLimit();
+            if (limit > 0)
+                Print($"[{EntrySignalName}] PropFirm 30% MAE limit today: {limit:F2} "
+                    + $"(start={AccountStartBalance:F0}, drawdown={AccountDrawdown:F0})");
+            else
+                Report($"[{Core.Globals.Now}] [{EntrySignalName}] ⛔ Account starting balance and trailing drawdown "
+                    + "are not set: every entry is skipped (PropFirm 30% negative P&L limit).", LogLevel.Alert);
+        }
+
         // MT5 checks the window when the bar after the signal candle opens. Inside a
         // session that is the signal bar's close, Time[0]. The session's last bar is
         // stamped with the session end (e.g. 00:00), but NinjaTrader only processes it on
@@ -984,6 +1038,21 @@ namespace NinjaTrader.NinjaScript.Strategies
                 if (ExceedsMaxGreenRun())
                 {
                     Print($"[{Time[0]}] [{EntrySignalName}] Green run exceeds MaxGreenRun={MaxGreenRun} - skipping entry");
+                    if (IsActiveOrder(longOrder) &&
+                        longOrder.OrderState != OrderState.CancelPending &&
+                        longOrder.OrderState != OrderState.CancelSubmitted)
+                        CancelOrder(longOrder);
+                    return;
+                }
+
+                // PropFirm's 30% negative P&L limit, checked before this candle overwrites the
+                // working entry's stop below. As with the green-run cap, a rejected green cancels
+                // the old pending entry.
+                double plannedLoss = (High[0] - Low[0]) * Instrument.MasterInstrument.PointValue * EntryQuantity;
+                double maeLimit = GetMaeLimit();
+                if (!(plannedLoss > 0 && plannedLoss <= maeLimit))
+                {
+                    Print($"[{Time[0]}] [{EntrySignalName}] Skipped candle: planned loss {plannedLoss:F2} exceeds or cannot be compared to 30% MAE limit {maeLimit:F2}.");
                     if (IsActiveOrder(longOrder) &&
                         longOrder.OrderState != OrderState.CancelPending &&
                         longOrder.OrderState != OrderState.CancelSubmitted)
